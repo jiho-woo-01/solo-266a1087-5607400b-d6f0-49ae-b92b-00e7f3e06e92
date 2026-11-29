@@ -2,8 +2,8 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse, Response
+from fastapi import FastAPI, HTTPException, Path, Response
+from fastapi.responses import JSONResponse
 
 from app.backup import (
     ExportError,
@@ -13,7 +13,23 @@ from app.backup import (
     list_batches,
 )
 from app.db import close_pool, get_pool, init_pool
-from app.schemas import BackupRequest, BackupResponse, TableExportInfo
+from app.freeze import (
+    BatchNotFrozenError,
+    FreezeBusyError,
+    freeze_batch,
+    get_frozen_batch,
+    list_frozen_batches,
+    start_freeze_service,
+    stop_freeze_service,
+    unfreeze_batch,
+)
+from app.schemas import (
+    BackupRequest,
+    BackupResponse,
+    FreezeRequest,
+    FreezeStatus,
+    TableExportInfo,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,7 +41,10 @@ logger = logging.getLogger("backup_api")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_pool()
+    # 按库中登记表恢复冻结守护锁，并启动断线自愈巡检
+    start_freeze_service(get_pool())
     yield
+    stop_freeze_service()
     close_pool()
 
 
@@ -121,3 +140,68 @@ def create_backup(req: BackupRequest):
             "X-Snapshot-Id": snapshot_id,
         },
     )
+
+
+@app.post(
+    "/api/v1/batches/{batch_no}/freeze",
+    response_model=FreezeStatus,
+    summary="按批次号冻结写入（等待在途同批写入结束后生效，重启后保持）",
+    responses={
+        200: {"description": "批次已处于冻结状态，幂等返回当前状态"},
+        201: {"description": "本次请求新建冻结"},
+        409: {"description": "在途同批写入超时未结束，冻结未生效"},
+    },
+)
+def freeze_one(
+    batch_no: str = Path(..., min_length=1, max_length=40),
+    req: FreezeRequest | None = None,
+):
+    if req is not None and req.batch_no != batch_no:
+        raise HTTPException(
+            status_code=400,
+            detail="路径批次号与请求体 batch_no 不一致",
+        )
+    reason = req.reason if req is not None else None
+    try:
+        status, created = freeze_batch(get_pool(), batch_no, reason)
+    except FreezeBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return JSONResponse(status, status_code=201 if created else 200)
+
+
+@app.delete(
+    "/api/v1/batches/{batch_no}/freeze",
+    response_model=FreezeStatus,
+    summary="解冻批次（删除冻结登记并释放守护锁，新事务可照常写入）",
+    responses={404: {"description": "批次当前未冻结"}},
+)
+def unfreeze_one(batch_no: str = Path(..., min_length=1, max_length=40)):
+    try:
+        return unfreeze_batch(get_pool(), batch_no)
+    except BatchNotFrozenError:
+        raise HTTPException(
+            status_code=404, detail=f"批次 {batch_no} 当前未冻结"
+        )
+
+
+@app.get(
+    "/api/v1/batches/{batch_no}/freeze",
+    response_model=FreezeStatus,
+    summary="查询单个批次的冻结状态",
+    responses={404: {"description": "批次未冻结"}},
+)
+def get_freeze(batch_no: str = Path(..., min_length=1, max_length=40)):
+    status = get_frozen_batch(get_pool(), batch_no)
+    if status is None:
+        raise HTTPException(
+            status_code=404, detail=f"批次 {batch_no} 未冻结"
+        )
+    return status
+
+
+@app.get(
+    "/api/v1/frozen-batches",
+    summary="列出所有冻结批次",
+)
+def list_freeze() -> dict[str, list[dict[str, object]]]:
+    return {"frozen_batches": list_frozen_batches(get_pool())}

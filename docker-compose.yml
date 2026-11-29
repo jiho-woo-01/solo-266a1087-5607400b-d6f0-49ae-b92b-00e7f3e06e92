@@ -28,6 +28,10 @@ services:
       DATABASE_URL: postgresql://backup:backup@db:5432/plant
       DB_POOL_MIN: "1"
       DB_POOL_MAX: "5"
+      # 冻结请求等待在途同批写入结束的最长时间（毫秒）
+      FREEZE_LOCK_TIMEOUT_MS: "30000"
+      # 守护连接断线后的自愈巡检间隔（秒）
+      FREEZE_WATCHDOG_INTERVAL_S: "10"
     ports:
       - "8000:8000"
     volumes:

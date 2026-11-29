@@ -86,7 +86,7 @@ def _export_once(
         # 工作事务：可重复读 + 绑定共享快照，保证与其他表读同一版本
         conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         conn.execute(
-            sql.SQL("SET TRANSACTION SNAPSHOT TO {}").format(
+            sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
                 sql.Literal(snapshot_id)
             )
         )

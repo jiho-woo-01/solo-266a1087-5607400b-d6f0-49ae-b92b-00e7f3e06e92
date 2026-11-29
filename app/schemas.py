@@ -35,6 +35,23 @@ class TableExportInfo(BaseModel):
     csv_file: str
 
 
+class FreezeRequest(BaseModel):
+    batch_no: str = Field(
+        ..., min_length=1, max_length=40, description="要冻结/解冻的批次号"
+    )
+    reason: str | None = Field(
+        default=None, max_length=200, description="冻结原因（可选，仅登记用）"
+    )
+
+
+class FreezeStatus(BaseModel):
+    batch_no: str
+    frozen: bool = True
+    reason: str | None = None
+    frozen_by: str
+    frozen_at: str
+
+
 class BackupResponse(BaseModel):
     batch_no: str
     snapshot_id: str

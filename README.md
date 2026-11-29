@@ -36,17 +36,19 @@ CSV）。导出期间产线照常写入，两张表始终基于**导出开始时
 ```
 .
 ├── app/                    # FastAPI 应用
-│   ├── main.py             # 路由：/health、/api/v1/batches、/api/v1/backups
+│   ├── main.py             # 路由：/health、/api/v1/batches、/api/v1/backups、冻结 API
 │   ├── backup.py           # 快照、并行导出、单表重试、ZIP 打包
+│   ├── freeze.py           # 批次冻结/解冻：守护咨询锁、持久化恢复、断线自愈
 │   ├── db.py               # psycopg3 连接池
 │   ├── schemas.py          # 请求/响应模型
 │   └── config.py
 ├── db/init/                # 容器首次启动自动执行（按文件名排序）
 │   ├── 01_schema.sql       # 两张表 + 索引 + 外键
 │   ├── 02_fault_injection.sql  # app_maybe_fail() 故障注入函数
-│   └── 03_seed.sql         # 三个批次的示例数据
+│   ├── 03_seed.sql         # 三个批次的示例数据
+│   └── 04_batch_freeze.sql # 冻结登记表、咨询锁键函数、写保护触发器
 ├── scripts/restore.py      # ZIP 回导同结构空表
-├── tests/smoke_test.py     # 容器内端到端冒烟测试
+├── tests/smoke_test.py     # 容器内端到端冒烟测试（含冻结用例）
 ├── Dockerfile
 ├── docker-compose.yml
 └── requirements.txt
@@ -113,6 +115,56 @@ curl -sS \
 | GET | `/health` | 健康检查（含数据库连通性） |
 | GET | `/api/v1/batches` | 列出可导出批次及行数 |
 | POST | `/api/v1/backups` | 导出 ZIP |
+| POST | `/api/v1/batches/{batch_no}/freeze` | 按批次号冻结写入（201=新建，200=已冻结幂等返回） |
+| DELETE | `/api/v1/batches/{batch_no}/freeze` | 解冻批次（未冻结返回 404） |
+| GET | `/api/v1/batches/{batch_no}/freeze` | 查询单批次冻结状态（未冻结 404） |
+| GET | `/api/v1/frozen-batches` | 列出所有冻结批次 |
+
+### 批次冻结/解冻（事故批次只读）
+
+运维排查产线故障时，可按批次号把该批次的工单与检验记录临时置为**只读**。
+强制逻辑全部在数据库内（触发器 + 咨询锁 + 冻结登记表），应用直连或 psql
+直接执行 SQL 同样生效，不依赖应用进程：
+
+- **冻结范围按行判断**：两张表都以各行的 `batch_no` 判定；UPDATE 改批次号时
+  原批次与新批次都必须可写，任一冻结即拒绝整行改动。
+- **冻结等待在途写入**：冻结请求等待该批次在途写事务结束（默认超时
+  `FREEZE_LOCK_TIMEOUT_MS=30000`，超时返回 **409** 且冻结不生效）；等待期间
+  其他批次照常读写，目标批次的 ZIP 导出也不受影响（导出只读，不申请写锁）。
+- **冻结前开启的事务也受限**：老快照事务（如 REPEATABLE READ）看不到新插入
+  的冻结登记行，但触发器内的咨询锁申请与事务快照无关，照样立即失败。
+- **冻结前未提交的改动不能在冻结期间提交**：提交时刻的延迟约束触发器会复检
+  排队中的冻结请求并拒绝提交，事务整体回滚、不留残行。
+- **TRUNCATE**：无法按行判断，存在任意冻结批次时语句级触发器一律拒绝。
+- **重启保持**：冻结事实持久化在 `batch_write_freezes` 表（位于 docker
+  volume `pgdata` 中）。API 重启时按表重建守护咨询锁；数据库重启导致守护
+  连接掉线时，后台巡检线程（`FREEZE_WATCHDOG_INTERVAL_S`）自动重连重新持锁，
+  巡检空窗期内登记表检查仍在拒绝写入。
+- **解冻后**：删除登记行并释放守护锁，新事务立即可正常写入。
+
+```bash
+# 冻结（请求体可省略；reason 可选）
+curl -s -X POST http://localhost:8000/api/v1/batches/B2026-1101/freeze \
+  -H 'Content-Type: application/json' \
+  -d '{"batch_no":"B2026-1101","reason":"incident-20261129"}'
+# -> 201 {"batch_no":"B2026-1101","frozen":true,"reason":"...",
+#         "frozen_by":"backup","frozen_at":"2026-..."}
+
+# 冻结期间直连 SQL 写入会被数据库拒绝（SQLSTATE P0001）
+# ERROR: BATCH_FROZEN: 批次 B2026-1101 已冻结，禁止对表 work_orders 执行 INSERT
+
+# 冻结期间导出 ZIP 照常
+curl -sS -OJ -H 'Content-Type: application/json' \
+  -d '{"batch_no":"B2026-1101"}' http://localhost:8000/api/v1/backups
+
+# 查看 / 解冻
+curl -s http://localhost:8000/api/v1/frozen-batches
+curl -s -X DELETE http://localhost:8000/api/v1/batches/B2026-1101/freeze
+```
+
+实现细节见 `db/init/04_batch_freeze.sql` 与 `app/freeze.py`。
+
+### 备份请求体
 
 `POST /api/v1/backups` 请求体：
 
@@ -157,7 +209,8 @@ docker compose exec api python /srv/tests/smoke_test.py
 ```
 
 覆盖：正常导出与 ZIP 结构、单表失败重试成功、重试仍失败不返回残缺备份、
-**导出期间并发写入仍读开始时快照**、CSV 回导空表的内容一致性、未知批次 404。
+**导出期间并发写入仍读开始时快照**、CSV 回导空表的内容一致性、未知批次 404、
+**批次冻结/解冻全链路（直连 SQL 拒绝、他批可写、冻结期仍可导出、解冻恢复）**。
 
 ## 七、设计说明与边界
 
