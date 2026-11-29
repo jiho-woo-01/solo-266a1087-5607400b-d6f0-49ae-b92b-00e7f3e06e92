@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: backup-db
+    environment:
+      POSTGRES_DB: plant
+      POSTGRES_USER: backup
+      POSTGRES_PASSWORD: backup
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U backup -d plant"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build: .
+    container_name: backup-api
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://backup:backup@db:5432/plant
+      DB_POOL_MIN: "1"
+      DB_POOL_MAX: "5"
+    ports:
+      - "8000:8000"
+    volumes:
+      # 仅测试用：让容器内可执行冒烟测试和恢复脚本
+      - ./tests:/srv/tests:ro
+      - ./scripts:/srv/scripts:ro
+    restart: unless-stopped
+
+volumes:
+  pgdata:
